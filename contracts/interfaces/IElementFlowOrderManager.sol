@@ -52,6 +52,16 @@ interface IElementFlowOrderManager {
     );
     event OrderRefunded(bytes32 indexed orderId, address indexed token, address indexed requester, uint256 amount);
 
+    /// @notice Fee terms snapshotted onto an order at creation (every v2 create path).
+    /// @dev Additive companion to {OrderCreated}, whose signature is frozen for backend
+    ///      log parsing. `custom` is true when the fee came from a `*WithFee` entrypoint,
+    ///      false when it fell back to the global `feeBps`. `feeAmount` is the amount that
+    ///      settlement will charge (refunds charge nothing).
+    event OrderFeeSnapshot(bytes32 indexed orderId, uint16 feeBps, uint256 feeAmount, bool custom);
+    /// @notice Fee actually charged when an order settled.
+    /// @dev Emitted alongside {OrderSettled}, which already carries `netAmount`/`feeAmount`.
+    event OrderFeeCharged(bytes32 indexed orderId, address indexed feeRecipient, uint16 feeBps, uint256 feeAmount);
+
     event TreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
     event FeeRecipientUpdated(address indexed previousRecipient, address indexed newRecipient);
     event FeeBpsUpdated(uint16 previousFeeBps, uint16 newFeeBps);
@@ -85,6 +95,36 @@ interface IElementFlowOrderManager {
         string calldata messageHash,
         bytes32 providerId,
         bytes32 intentKey
+    ) external returns (bytes32 orderId);
+
+    /**
+     * @notice {createOrder} with a per-order fee instead of the global `feeBps`.
+     * @dev Restricted to `ORDER_CREATOR_ROLE` (the backend create wallet) so an end user
+     *      self-creating an order can never pick their own fee. `orderFeeBps` must be
+     *      `<= MAX_FEE_BPS`; zero is a valid (fee-free) value.
+     */
+    function createOrderWithFee(
+        address requester,
+        address refundAddress,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        string calldata messageHash,
+        uint16 orderFeeBps
+    ) external returns (bytes32 orderId);
+
+    /// @notice {createOrderWithProvider} with a per-order fee. Same restrictions as
+    ///         {createOrderWithFee}.
+    function createOrderWithProviderAndFee(
+        address requester,
+        address refundAddress,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        string calldata messageHash,
+        bytes32 providerId,
+        bytes32 intentKey,
+        uint16 orderFeeBps
     ) external returns (bytes32 orderId);
 
     function settleOrder(bytes32 orderId) external;

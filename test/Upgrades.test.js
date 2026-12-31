@@ -166,7 +166,7 @@ describe("Upgrade safety", function () {
     it("keeps the same proxy address", async function () {
       const ctx = await loadFixture(upgradedFixture);
       expect(await ctx.v2.getAddress()).to.equal(await ctx.v1.getAddress());
-      expect(await ctx.v2.getVersion()).to.equal("2.1.0");
+      expect(await ctx.v2.getVersion()).to.equal("2.2.0");
     });
 
     it("preserves v1 storage: treasury and legacy orders", async function () {
@@ -561,7 +561,7 @@ describe("Upgrade safety", function () {
       const v21 = await upgrades.upgradeProxy(proxy, V21, { kind: "uups" });
 
       expect(await v21.getAddress()).to.equal(proxy);
-      expect(await v21.getVersion()).to.equal("2.1.0");
+      expect(await v21.getVersion()).to.equal("2.2.0");
       expect(await v21.escrowedBalance(tokenAddress)).to.equal(usdc(500));
       expect((await v21.getOrderRecord(orderId)).status).to.equal(OrderStatus.Pending);
       // Pre-upgrade orders have no stored refundAddress → payout defaults to payer.

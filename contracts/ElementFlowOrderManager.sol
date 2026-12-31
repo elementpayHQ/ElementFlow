@@ -140,8 +140,11 @@ contract ElementFlowOrderManager is
     /// @notice Recipient of protocol fees. Separated from `treasury` so fee revenue and
     ///         settlement float can live in different custody arrangements.
     address public feeRecipient;
-    /// @notice Current protocol fee. Snapshotted onto each order at creation time so a
+    /// @notice Default protocol fee. Snapshotted onto each order at creation time so a
     ///         later fee change cannot retroactively alter a pending order's economics.
+    ///         `ORDER_CREATOR_ROLE` may override it per order (bounded by `MAX_FEE_BPS`)
+    ///         via the `*WithFee` create entrypoints; the override is stored in the same
+    ///         `Order.feeBps` field, so settlement/refund code is unchanged.
     uint16 public feeBps;
     /// @notice Seconds after creation at which an order becomes permissionlessly refundable.
     uint64 public orderTtl;
@@ -274,17 +277,19 @@ contract ElementFlowOrderManager is
         OrderTypes.OrderType orderType,
         string calldata messageHash
     ) external override returns (bytes32) {
-        return
-            _createOrder(
-                requester,
-                refundAddress,
-                amount,
-                token,
-                orderType,
-                messageHash,
-                defaultProviderId,
-                keccak256(bytes(messageHash))
-            );
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            defaultProviderId,
+            keccak256(bytes(messageHash)),
+            feeBps
+        );
+        _emitFeeSnapshot(orderId, false);
+        return orderId;
     }
 
     /// @inheritdoc IElementFlowOrderManager
@@ -298,19 +303,86 @@ contract ElementFlowOrderManager is
         bytes32 providerId,
         bytes32 intentKey
     ) external override returns (bytes32) {
-        return
-            _createOrder(
-                requester,
-                refundAddress,
-                amount,
-                token,
-                orderType,
-                messageHash,
-                providerId,
-                intentKey
-            );
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            providerId,
+            intentKey,
+            feeBps
+        );
+        _emitFeeSnapshot(orderId, false);
+        return orderId;
     }
 
+    /**
+     * @inheritdoc IElementFlowOrderManager
+     * @dev Trust model: the per-order fee is set by the operator at creation. Only
+     *      `ORDER_CREATOR_ROLE` may call this — even when `requester == msg.sender` — so a
+     *      user who self-creates through {createOrder} always pays the global `feeBps`
+     *      and can never choose a cheaper one. A compromised creator key is bounded by
+     *      `MAX_FEE_BPS`, the same ceiling that binds admin via {setFeeBps}.
+     */
+    function createOrderWithFee(
+        address requester,
+        address refundAddress,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        string calldata messageHash,
+        uint16 orderFeeBps
+    ) external override onlyRole(ORDER_CREATOR_ROLE) returns (bytes32) {
+        _validateFeeBps(orderFeeBps);
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            defaultProviderId,
+            keccak256(bytes(messageHash)),
+            orderFeeBps
+        );
+        _emitFeeSnapshot(orderId, true);
+        return orderId;
+    }
+
+    /// @inheritdoc IElementFlowOrderManager
+    /// @dev Same trust model as {createOrderWithFee}.
+    function createOrderWithProviderAndFee(
+        address requester,
+        address refundAddress,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        string calldata messageHash,
+        bytes32 providerId,
+        bytes32 intentKey,
+        uint16 orderFeeBps
+    ) external override onlyRole(ORDER_CREATOR_ROLE) returns (bytes32) {
+        _validateFeeBps(orderFeeBps);
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            providerId,
+            intentKey,
+            orderFeeBps
+        );
+        _emitFeeSnapshot(orderId, true);
+        return orderId;
+    }
+
+    /// @dev `snapshotFeeBps` is the fee stored on the order: the global `feeBps` for the
+    ///      legacy entrypoints, or an already-validated per-order value from a `*WithFee`
+    ///      entrypoint.
     function _createOrder(
         address payer,
         address refundAddress,
@@ -319,7 +391,8 @@ contract ElementFlowOrderManager is
         OrderTypes.OrderType orderType,
         string calldata messageHash,
         bytes32 providerId,
-        bytes32 intentKey
+        bytes32 intentKey,
+        uint16 snapshotFeeBps
     ) private whenNotPaused nonReentrant returns (bytes32 orderId) {
         if (payer == address(0) || token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
@@ -336,8 +409,6 @@ contract ElementFlowOrderManager is
 
         orderId = computeOrderId(payer, amount, token, orderType, intentKey);
         if (_orders[orderId].status != OrderTypes.OrderStatus.None) revert OrderAlreadyExists(orderId);
-
-        uint16 snapshotFeeBps = feeBps;
 
         // --- effects -------------------------------------------------------
         _orders[orderId] = OrderTypes.Order({
@@ -386,6 +457,15 @@ contract ElementFlowOrderManager is
         emit OrderCreated(orderId, token, payer, amount, messageHash, 0, orderType);
     }
 
+    /// @dev Emitted by every v2 create entrypoint right after {_createOrder}. Lives outside
+    ///      `_createOrder` (reading the stored snapshot back) to stay under the legacy
+    ///      code generator's stack limit without switching the build to via-IR.
+    function _emitFeeSnapshot(bytes32 orderId, bool customFee) private {
+        OrderTypes.Order storage order = _orders[orderId];
+        uint16 bps = order.feeBps;
+        emit OrderFeeSnapshot(orderId, bps, (order.amount * bps) / MAX_BPS, customFee);
+    }
+
     /* ------------------------------------------------------------ settlement */
 
     /// @inheritdoc IElementFlowOrderManager
@@ -426,6 +506,7 @@ contract ElementFlowOrderManager is
         }
 
         emit OrderSettled(orderId, token, requester, netAmount, feeAmount, providerId);
+        emit OrderFeeCharged(orderId, feeRecipient, order.feeBps, feeAmount);
     }
 
     function _settleOffRamp(
@@ -688,9 +769,14 @@ contract ElementFlowOrderManager is
     }
 
     function _setFeeBps(uint16 feeBps_) private {
-        if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh(feeBps_, MAX_FEE_BPS);
+        _validateFeeBps(feeBps_);
         emit FeeBpsUpdated(feeBps, feeBps_);
         feeBps = feeBps_;
+    }
+
+    /// @dev Single cap check shared by the global fee and every per-order fee.
+    function _validateFeeBps(uint16 feeBps_) private pure {
+        if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh(feeBps_, MAX_FEE_BPS);
     }
 
     function _setOrderTtl(uint64 orderTtl_) private {
@@ -804,7 +890,7 @@ contract ElementFlowOrderManager is
     }
 
     function getVersion() external pure virtual returns (string memory) {
-        return "2.1.0";
+        return "2.2.0";
     }
 
     /* --------------------------------------------------------------- internals */
