@@ -60,6 +60,8 @@ interface IElementFlowOrderManager {
     event OrderFeeSnapshot(bytes32 indexed orderId, uint16 feeBps, uint256 feeAmount, bool custom);
     /// @notice Fee actually charged when an order settled.
     /// @dev Emitted alongside {OrderSettled}, which already carries `netAmount`/`feeAmount`.
+    ///      For a provider-routed on-ramp the adapter pays the fee; like
+    ///      `OrderSettled.feeAmount`, the value is the intended fee, not a measured transfer.
     event OrderFeeCharged(bytes32 indexed orderId, address indexed feeRecipient, uint16 feeBps, uint256 feeAmount);
 
     event TreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
@@ -102,6 +104,9 @@ interface IElementFlowOrderManager {
      * @dev Restricted to `ORDER_CREATOR_ROLE` (the backend create wallet) so an end user
      *      self-creating an order can never pick their own fee. `orderFeeBps` must be
      *      `<= MAX_FEE_BPS`; zero is a valid (fee-free) value.
+     *      The order id is {computeOrderIdWithFee}(requester, amount, token, orderType,
+     *      keccak256(bytes(messageHash)), orderFeeBps) — NOT {computeOrderId}, so a user
+     *      self-creating the same intent at the global fee cannot collide with it.
      */
     function createOrderWithFee(
         address requester,
@@ -114,7 +119,7 @@ interface IElementFlowOrderManager {
     ) external returns (bytes32 orderId);
 
     /// @notice {createOrderWithProvider} with a per-order fee. Same restrictions as
-    ///         {createOrderWithFee}.
+    ///         {createOrderWithFee}; id = {computeOrderIdWithFee}(…, intentKey, orderFeeBps).
     function createOrderWithProviderAndFee(
         address requester,
         address refundAddress,
@@ -166,6 +171,16 @@ interface IElementFlowOrderManager {
         address token,
         OrderTypes.OrderType orderType,
         bytes32 intentKey
+    ) external view returns (bytes32);
+
+    /// @notice Order id used by the `*WithFee` entrypoints. Disjoint from {computeOrderId}.
+    function computeOrderIdWithFee(
+        address requester,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        bytes32 intentKey,
+        uint16 orderFeeBps
     ) external view returns (bytes32);
 
     function availableLiquidity(address token) external view returns (uint256);

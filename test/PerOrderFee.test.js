@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
 const { loadFixture, time } = require("@nomicfoundation/hardhat-network-helpers");
+const { anyValue } = require("@nomicfoundation/hardhat-chai-matchers/withArgs");
 
 const {
   OrderType,
@@ -32,6 +33,22 @@ describe("Per-order fee", function () {
 
   const feeOf = (amount, bps) => (amount * BigInt(bps)) / MAX_BPS;
 
+  const FEE_ORDER_ID_TAG = ethers.id("ElementFlow.OrderManager.feeOrderId.v1");
+
+  /**
+   * Independent JS re-derivation of `computeOrderIdWithFee` — this is the recipe the
+   * backend must use (web3.py: `keccak(abi.encode([...same types...], [...]))`).
+   */
+  async function feeOrderIdJs(ctx, requester, amount, orderType, intentKey, feeBps) {
+    const { chainId } = await ethers.provider.getNetwork();
+    return ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(
+        ["uint256", "address", "address", "uint256", "address", "uint8", "bytes32", "bytes32", "uint16"],
+        [chainId, await ctx.manager.getAddress(), requester, amount, await ctx.token.getAddress(), orderType, intentKey, FEE_ORDER_ID_TAG, feeBps]
+      )
+    );
+  }
+
   /** Creates an order through one of the `*WithFee` entrypoints and returns its id. */
   async function createWithFee(ctx, overrides = {}) {
     const {
@@ -50,7 +67,7 @@ describe("Per-order fee", function () {
     const payer = requester.address ?? requester;
     const refund = typeof refundAddress === "string" ? refundAddress : refundAddress.address;
     const key = intentKey ?? intentKeyFor(messageHash);
-    const orderId = await ctx.manager.computeOrderId(payer, amount, tokenAddress, orderType, key);
+    const orderId = await feeOrderIdJs(ctx, payer, amount, orderType, key, feeBps);
 
     const tx =
       providerId === null
@@ -150,7 +167,7 @@ describe("Per-order fee", function () {
       expect(await ctx.manager.escrowedBalance(await ctx.token.getAddress())).to.equal(0);
     });
 
-    it("createOrderWithFee routes via the default provider and matches createOrder's id derivation", async function () {
+    it("createOrderWithFee routes via the default provider; id comes from computeOrderIdWithFee, not computeOrderId", async function () {
       const ctx = await loadFixture(feeFixture);
       await fundFloat(ctx);
       const amount = usdc(1000);
@@ -158,15 +175,19 @@ describe("Per-order fee", function () {
       const messageHash = "onramp-custom";
       const { orderId } = await createWithFee(ctx, { amount, orderType: OrderType.OnRamp, messageHash, feeBps: bps });
 
-      // Same id the legacy createOrder would derive for this intent.
+      const tokenAddress = await ctx.token.getAddress();
       expect(orderId).to.equal(
-        await ctx.manager.computeOrderId(
+        await ctx.manager.computeOrderIdWithFee(
           ctx.user.address,
           amount,
-          await ctx.token.getAddress(),
+          tokenAddress,
           OrderType.OnRamp,
-          intentKeyFor(messageHash)
+          intentKeyFor(messageHash),
+          bps
         )
+      );
+      expect(orderId).to.not.equal(
+        await ctx.manager.computeOrderId(ctx.user.address, amount, tokenAddress, OrderType.OnRamp, intentKeyFor(messageHash))
       );
       const rec = await ctx.manager.getOrderRecord(orderId);
       expect(rec.providerId).to.equal(await ctx.manager.defaultProviderId());
@@ -218,17 +239,95 @@ describe("Per-order fee", function () {
       expect(await ctx.manager.feeBps()).to.equal(GLOBAL_FEE);
     });
 
-    it("cannot re-price an existing order by re-creating the same intent", async function () {
+  });
+
+  describe("order id space (front-running)", function () {
+    it("computeOrderIdWithFee matches the stored/emitted id and the JS re-derivation", async function () {
+      const ctx = await loadFixture(feeFixture);
+      const amount = usdc(1000);
+      await approve(ctx, ctx.user, amount);
+      const key = ethers.id("helper-intent");
+      const { orderId, tx } = await createWithFee(ctx, { amount, providerId: INTERNAL, intentKey: key, feeBps: 1_234 });
+
+      const helper = await ctx.manager.computeOrderIdWithFee(
+        ctx.user.address,
+        amount,
+        await ctx.token.getAddress(),
+        OrderType.OffRamp,
+        key,
+        1_234
+      );
+      expect(helper).to.equal(orderId);
+      expect(await ctx.manager.FEE_ORDER_ID_TAG()).to.equal(FEE_ORDER_ID_TAG);
+      expect((await ctx.manager.getOrderRecord(orderId)).status).to.equal(OrderStatus.Pending);
+      await expect(tx).to.emit(ctx.manager, "OrderFeeSnapshot").withArgs(helper, 1_234, feeOf(amount, 1_234), true);
+      await expect(tx).to.emit(ctx.manager, "OrderCreated").withArgs(helper, await ctx.token.getAddress(), ctx.user.address, amount, anyValue, 0, OrderType.OffRamp);
+    });
+
+    it("a user self-creating the same intent first (createOrder) neither blocks nor re-prices the creator's fee order", async function () {
       const ctx = await loadFixture(feeFixture);
       const amount = usdc(1000);
       await approve(ctx, ctx.user, amount * 2n);
-      const messageHash = "same-intent";
-      const { orderId } = await createOrder(ctx, { amount, messageHash });
+      const messageHash = "front-run-me";
 
-      await expect(createWithFee(ctx, { amount, messageHash, feeBps: 0 }))
+      // Front-run: user submits the identical create themselves at the global fee.
+      const self = await createOrder(ctx, { amount, messageHash, signer: ctx.user });
+      // Backend's priced create still lands, under a different id.
+      const priced = await createWithFee(ctx, { amount, messageHash, feeBps: 200 });
+
+      expect(priced.orderId).to.not.equal(self.orderId);
+      expect((await ctx.manager.getOrderRecord(self.orderId)).feeBps).to.equal(GLOBAL_FEE);
+      expect((await ctx.manager.getOrderRecord(priced.orderId)).feeBps).to.equal(200);
+      expect((await ctx.manager.getOrderRecord(priced.orderId)).status).to.equal(OrderStatus.Pending);
+    });
+
+    it("a self-create via createOrderWithProvider cannot squat the fee order id with any chosen intentKey", async function () {
+      const ctx = await loadFixture(feeFixture);
+      const amount = usdc(1000);
+      await approve(ctx, ctx.user, amount * 3n);
+      const key = ethers.id("squat");
+      const target = await feeOrderIdJs(ctx, ctx.user.address, amount, OrderType.OffRamp, key, 200);
+
+      // The obvious "derived intent" a squatter would try, plus the raw key.
+      const derivedKey = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(["bytes32", "uint16", "bytes32"], [key, 200, FEE_ORDER_ID_TAG])
+      );
+      for (const k of [key, derivedKey]) {
+        const squat = await createOrder(ctx, { amount, signer: ctx.user, providerId: INTERNAL, intentKey: k });
+        expect(squat.orderId).to.not.equal(target);
+      }
+
+      const priced = await createWithFee(ctx, { amount, providerId: INTERNAL, intentKey: key, feeBps: 200 });
+      expect(priced.orderId).to.equal(target);
+      expect((await ctx.manager.getOrderRecord(target)).feeBps).to.equal(200);
+    });
+
+    it("re-creating the same priced intent with the same fee reverts OrderAlreadyExists", async function () {
+      const ctx = await loadFixture(feeFixture);
+      const amount = usdc(1000);
+      await approve(ctx, ctx.user, amount * 2n);
+      const first = await createWithFee(ctx, { amount, messageHash: "dup", feeBps: 500 });
+      await expect(createWithFee(ctx, { amount, messageHash: "dup", feeBps: 500 }))
         .to.be.revertedWithCustomError(ctx.manager, "OrderAlreadyExists")
-        .withArgs(orderId);
-      expect((await ctx.manager.getOrderRecord(orderId)).feeBps).to.equal(GLOBAL_FEE);
+        .withArgs(first.orderId);
+
+      const key = ethers.id("dup-provider");
+      const second = await createWithFee(ctx, { amount, providerId: INTERNAL, intentKey: key, feeBps: 500 });
+      await expect(createWithFee(ctx, { amount, providerId: INTERNAL, intentKey: key, feeBps: 500 }))
+        .to.be.revertedWithCustomError(ctx.manager, "OrderAlreadyExists")
+        .withArgs(second.orderId);
+    });
+
+    it("different fees for the same intent give different ids", async function () {
+      const ctx = await loadFixture(feeFixture);
+      const tokenAddress = await ctx.token.getAddress();
+      const key = intentKeyFor("same");
+      const ids = new Set();
+      for (const bps of [0, 1, 1_000, MAX_FEE_BPS]) {
+        ids.add(await ctx.manager.computeOrderIdWithFee(ctx.user.address, usdc(1), tokenAddress, OrderType.OffRamp, key, bps));
+      }
+      ids.add(await ctx.manager.computeOrderId(ctx.user.address, usdc(1), tokenAddress, OrderType.OffRamp, key));
+      expect(ids.size).to.equal(5);
     });
 
     it("respects pause", async function () {
