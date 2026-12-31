@@ -332,7 +332,10 @@ contract ElementFlowOrderManager is
      *
      *      Order id: {computeOrderIdWithFee} with `intentKey = keccak256(bytes(messageHash))`.
      *      This is deliberately NOT the id {createOrder} would derive for the same
-     *      arguments — see {computeOrderIdWithFee} for why.
+     *      arguments — see {computeOrderIdWithFee} for why. The fee is NOT part of the id:
+     *      retrying an intent (even at a re-quoted fee) reverts `OrderAlreadyExists` and the
+     *      first fee stands. Read the stored fee via {getOrderRecord}; a deliberate reprice
+     *      needs a new intent (new `messageHash`).
      */
     function createOrderWithFee(
         address requester,
@@ -360,8 +363,9 @@ contract ElementFlowOrderManager is
     }
 
     /// @inheritdoc IElementFlowOrderManager
-    /// @dev Same trust model as {createOrderWithFee}. Order id: {computeOrderIdWithFee}
-    ///      over the caller's `intentKey` and `orderFeeBps` (not {computeOrderId}).
+    /// @dev Same trust model and idempotency as {createOrderWithFee}. Order id:
+    ///      {computeOrderIdWithFee} over the caller's `intentKey` (not {computeOrderId});
+    ///      the fee is not part of the id, so a reprice needs a new `intentKey`.
     function createOrderWithProviderAndFee(
         address requester,
         address refundAddress,
@@ -420,7 +424,7 @@ contract ElementFlowOrderManager is
 
         orderId = feeSpec & CUSTOM_FEE_FLAG == 0
             ? computeOrderId(payer, amount, token, orderType, intentKey)
-            : computeOrderIdWithFee(payer, amount, token, orderType, intentKey, uint16(feeSpec));
+            : computeOrderIdWithFee(payer, amount, token, orderType, intentKey);
         if (_orders[orderId].status != OrderTypes.OrderStatus.None) revert OrderAlreadyExists(orderId);
 
         // --- effects -------------------------------------------------------
@@ -825,9 +829,13 @@ contract ElementFlowOrderManager is
     }
 
     /// @inheritdoc IElementFlowOrderManager
-    /// @dev Separate id space for fee-priced orders. The preimage carries two extra words
-    ///      (`FEE_ORDER_ID_TAG`, `orderFeeBps`), so it is longer than any {computeOrderId}
-    ///      preimage and can never equal one, whatever `intentKey` a caller picks.
+    /// @dev Separate id space for fee-priced orders. The preimage carries one extra word
+    ///      (`FEE_ORDER_ID_TAG`), so it is longer than any {computeOrderId} preimage and can
+    ///      never equal one, whatever `intentKey` a caller picks.
+    ///
+    ///      The fee is deliberately NOT in the preimage: one intent maps to exactly one
+    ///      priced order whatever fee is quoted, so a backend retry at a re-quoted fee hits
+    ///      `OrderAlreadyExists` instead of escrowing / reserving / paying a second time.
     ///
     ///      Why not just fold the fee into `intentKey`: a user may self-create through
     ///      {createOrderWithProvider} with an arbitrary `intentKey`, so any derived key
@@ -840,8 +848,7 @@ contract ElementFlowOrderManager is
         uint256 amount,
         address token,
         OrderTypes.OrderType orderType,
-        bytes32 intentKey,
-        uint16 orderFeeBps
+        bytes32 intentKey
     ) public view override returns (bytes32) {
         return
             keccak256(
@@ -853,8 +860,7 @@ contract ElementFlowOrderManager is
                     token,
                     orderType,
                     intentKey,
-                    FEE_ORDER_ID_TAG,
-                    orderFeeBps
+                    FEE_ORDER_ID_TAG
                 )
             );
     }

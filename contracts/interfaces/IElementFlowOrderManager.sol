@@ -105,8 +105,11 @@ interface IElementFlowOrderManager {
      *      self-creating an order can never pick their own fee. `orderFeeBps` must be
      *      `<= MAX_FEE_BPS`; zero is a valid (fee-free) value.
      *      The order id is {computeOrderIdWithFee}(requester, amount, token, orderType,
-     *      keccak256(bytes(messageHash)), orderFeeBps) — NOT {computeOrderId}, so a user
-     *      self-creating the same intent at the global fee cannot collide with it.
+     *      keccak256(bytes(messageHash))) — NOT {computeOrderId}, so a user self-creating
+     *      the same intent at the global fee cannot collide with it. The fee is not part
+     *      of the id: re-sending the same intent at any fee reverts `OrderAlreadyExists`
+     *      (idempotent success; read the stored fee via {getOrderRecord}). A deliberate
+     *      reprice needs a new intent.
      */
     function createOrderWithFee(
         address requester,
@@ -119,7 +122,7 @@ interface IElementFlowOrderManager {
     ) external returns (bytes32 orderId);
 
     /// @notice {createOrderWithProvider} with a per-order fee. Same restrictions as
-    ///         {createOrderWithFee}; id = {computeOrderIdWithFee}(…, intentKey, orderFeeBps).
+    ///         {createOrderWithFee}; id = {computeOrderIdWithFee}(…, intentKey).
     function createOrderWithProviderAndFee(
         address requester,
         address refundAddress,
@@ -179,8 +182,7 @@ interface IElementFlowOrderManager {
         uint256 amount,
         address token,
         OrderTypes.OrderType orderType,
-        bytes32 intentKey,
-        uint16 orderFeeBps
+        bytes32 intentKey
     ) external view returns (bytes32);
 
     function availableLiquidity(address token) external view returns (uint256);
