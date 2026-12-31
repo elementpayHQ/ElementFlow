@@ -83,6 +83,10 @@ contract ElementFlowOrderManager is
     ///      (instantly refundable orders) and an effectively infinite one.
     uint64 public constant MIN_ORDER_TTL = 15 minutes;
     uint64 public constant MAX_ORDER_TTL = 30 days;
+    /// @dev Flag bit in {_createOrder}'s packed `feeSpec` (above the 16 fee bits).
+    uint256 private constant CUSTOM_FEE_FLAG = 1 << 16;
+    /// @notice Domain tag mixed into {computeOrderIdWithFee} preimages.
+    bytes32 public constant FEE_ORDER_ID_TAG = keccak256("ElementFlow.OrderManager.feeOrderId.v1");
 
     /* --------------------------------------------------- v1 storage (slots 0-2) */
 
@@ -140,8 +144,11 @@ contract ElementFlowOrderManager is
     /// @notice Recipient of protocol fees. Separated from `treasury` so fee revenue and
     ///         settlement float can live in different custody arrangements.
     address public feeRecipient;
-    /// @notice Current protocol fee. Snapshotted onto each order at creation time so a
+    /// @notice Default protocol fee. Snapshotted onto each order at creation time so a
     ///         later fee change cannot retroactively alter a pending order's economics.
+    ///         `ORDER_CREATOR_ROLE` may override it per order (bounded by `MAX_FEE_BPS`)
+    ///         via the `*WithFee` create entrypoints; the override is stored in the same
+    ///         `Order.feeBps` field, so settlement/refund code is unchanged.
     uint16 public feeBps;
     /// @notice Seconds after creation at which an order becomes permissionlessly refundable.
     uint64 public orderTtl;
@@ -274,17 +281,19 @@ contract ElementFlowOrderManager is
         OrderTypes.OrderType orderType,
         string calldata messageHash
     ) external override returns (bytes32) {
-        return
-            _createOrder(
-                requester,
-                refundAddress,
-                amount,
-                token,
-                orderType,
-                messageHash,
-                defaultProviderId,
-                keccak256(bytes(messageHash))
-            );
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            defaultProviderId,
+            keccak256(bytes(messageHash)),
+            uint256(feeBps)
+        );
+        _emitFeeSnapshot(orderId, false);
+        return orderId;
     }
 
     /// @inheritdoc IElementFlowOrderManager
@@ -298,19 +307,97 @@ contract ElementFlowOrderManager is
         bytes32 providerId,
         bytes32 intentKey
     ) external override returns (bytes32) {
-        return
-            _createOrder(
-                requester,
-                refundAddress,
-                amount,
-                token,
-                orderType,
-                messageHash,
-                providerId,
-                intentKey
-            );
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            providerId,
+            intentKey,
+            uint256(feeBps)
+        );
+        _emitFeeSnapshot(orderId, false);
+        return orderId;
     }
 
+    /**
+     * @inheritdoc IElementFlowOrderManager
+     * @dev Trust model: the per-order fee is set by the operator at creation. Only
+     *      `ORDER_CREATOR_ROLE` may call this — even when `requester == msg.sender` — so a
+     *      user who self-creates through {createOrder} always pays the global `feeBps`
+     *      and can never choose a cheaper one. A compromised creator key is bounded by
+     *      `MAX_FEE_BPS`, the same ceiling that binds admin via {setFeeBps}.
+     *
+     *      Order id: {computeOrderIdWithFee} with `intentKey = keccak256(bytes(messageHash))`.
+     *      This is deliberately NOT the id {createOrder} would derive for the same
+     *      arguments — see {computeOrderIdWithFee} for why. The fee is NOT part of the id:
+     *      retrying an intent (even at a re-quoted fee) reverts `OrderAlreadyExists` and the
+     *      first fee stands. Read the stored fee via {getOrderRecord}; a deliberate reprice
+     *      needs a new intent (new `messageHash`).
+     */
+    function createOrderWithFee(
+        address requester,
+        address refundAddress,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        string calldata messageHash,
+        uint16 orderFeeBps
+    ) external override onlyRole(ORDER_CREATOR_ROLE) returns (bytes32) {
+        _validateFeeBps(orderFeeBps);
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            defaultProviderId,
+            keccak256(bytes(messageHash)),
+            _customFeeSpec(orderFeeBps)
+        );
+        _emitFeeSnapshot(orderId, true);
+        return orderId;
+    }
+
+    /// @inheritdoc IElementFlowOrderManager
+    /// @dev Same trust model and idempotency as {createOrderWithFee}. Order id:
+    ///      {computeOrderIdWithFee} over the caller's `intentKey` (not {computeOrderId});
+    ///      the fee is not part of the id, so a reprice needs a new `intentKey`.
+    function createOrderWithProviderAndFee(
+        address requester,
+        address refundAddress,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        string calldata messageHash,
+        bytes32 providerId,
+        bytes32 intentKey,
+        uint16 orderFeeBps
+    ) external override onlyRole(ORDER_CREATOR_ROLE) returns (bytes32) {
+        _validateFeeBps(orderFeeBps);
+        bytes32 orderId = _createOrder(
+            requester,
+            refundAddress,
+            amount,
+            token,
+            orderType,
+            messageHash,
+            providerId,
+            intentKey,
+            _customFeeSpec(orderFeeBps)
+        );
+        _emitFeeSnapshot(orderId, true);
+        return orderId;
+    }
+
+    /// @dev `feeSpec` packs the fee snapshot into one stack slot (legacy code generator is at
+    ///      its stack limit here): low 16 bits = bps to store on the order (global `feeBps`
+    ///      for legacy entrypoints, an already-validated per-order value for `*WithFee`);
+    ///      bit `CUSTOM_FEE_FLAG` set = fee-priced order, whose id comes from
+    ///      {computeOrderIdWithFee} instead of {computeOrderId}.
     function _createOrder(
         address payer,
         address refundAddress,
@@ -319,7 +406,8 @@ contract ElementFlowOrderManager is
         OrderTypes.OrderType orderType,
         string calldata messageHash,
         bytes32 providerId,
-        bytes32 intentKey
+        bytes32 intentKey,
+        uint256 feeSpec
     ) private whenNotPaused nonReentrant returns (bytes32 orderId) {
         if (payer == address(0) || token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
@@ -334,17 +422,17 @@ contract ElementFlowOrderManager is
             revert NotOrderCreator(msg.sender, payer);
         }
 
-        orderId = computeOrderId(payer, amount, token, orderType, intentKey);
+        orderId = feeSpec & CUSTOM_FEE_FLAG == 0
+            ? computeOrderId(payer, amount, token, orderType, intentKey)
+            : computeOrderIdWithFee(payer, amount, token, orderType, intentKey);
         if (_orders[orderId].status != OrderTypes.OrderStatus.None) revert OrderAlreadyExists(orderId);
-
-        uint16 snapshotFeeBps = feeBps;
 
         // --- effects -------------------------------------------------------
         _orders[orderId] = OrderTypes.Order({
             requester: payer,
             orderType: orderType,
             status: OrderTypes.OrderStatus.Pending,
-            feeBps: snapshotFeeBps,
+            feeBps: uint16(feeSpec),
             createdAt: uint64(block.timestamp),
             token: token,
             expiresAt: uint64(block.timestamp) + orderTtl,
@@ -377,13 +465,22 @@ contract ElementFlowOrderManager is
         }
 
         if (providerId != bytes32(0)) {
-            uint256 feeAmount = (amount * snapshotFeeBps) / MAX_BPS;
+            uint256 feeAmount = (amount * uint16(feeSpec)) / MAX_BPS;
             IOnRampProvider(_resolveProvider(providerId)).onOrderCreated(
                 _buildContext(orderId, _orders[orderId], amount, feeAmount)
             );
         }
 
         emit OrderCreated(orderId, token, payer, amount, messageHash, 0, orderType);
+    }
+
+    /// @dev Emitted by every v2 create entrypoint right after {_createOrder}. Lives outside
+    ///      `_createOrder` (reading the stored snapshot back) to stay under the legacy
+    ///      code generator's stack limit without switching the build to via-IR.
+    function _emitFeeSnapshot(bytes32 orderId, bool customFee) private {
+        OrderTypes.Order storage order = _orders[orderId];
+        uint16 bps = order.feeBps;
+        emit OrderFeeSnapshot(orderId, bps, (order.amount * bps) / MAX_BPS, customFee);
     }
 
     /* ------------------------------------------------------------ settlement */
@@ -426,6 +523,11 @@ contract ElementFlowOrderManager is
         }
 
         emit OrderSettled(orderId, token, requester, netAmount, feeAmount, providerId);
+        // Like `OrderSettled.feeAmount`, this is the fee the order owes. For a provider-
+        // routed on-ramp the adapter pays it to `feeRecipient`; only the beneficiary's
+        // `netAmount` is balance-checked, so the fee figure is the intended one, not a
+        // measured transfer.
+        emit OrderFeeCharged(orderId, feeRecipient, order.feeBps, feeAmount);
     }
 
     function _settleOffRamp(
@@ -688,9 +790,19 @@ contract ElementFlowOrderManager is
     }
 
     function _setFeeBps(uint16 feeBps_) private {
-        if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh(feeBps_, MAX_FEE_BPS);
+        _validateFeeBps(feeBps_);
         emit FeeBpsUpdated(feeBps, feeBps_);
         feeBps = feeBps_;
+    }
+
+    /// @dev Packs a validated per-order fee for {_createOrder}.
+    function _customFeeSpec(uint16 orderFeeBps) private pure returns (uint256) {
+        return uint256(orderFeeBps) | CUSTOM_FEE_FLAG;
+    }
+
+    /// @dev Single cap check shared by the global fee and every per-order fee.
+    function _validateFeeBps(uint16 feeBps_) private pure {
+        if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh(feeBps_, MAX_FEE_BPS);
     }
 
     function _setOrderTtl(uint64 orderTtl_) private {
@@ -714,6 +826,43 @@ contract ElementFlowOrderManager is
         bytes32 intentKey
     ) public view override returns (bytes32) {
         return keccak256(abi.encode(block.chainid, address(this), requester, amount, token, orderType, intentKey));
+    }
+
+    /// @inheritdoc IElementFlowOrderManager
+    /// @dev Separate id space for fee-priced orders. The preimage carries one extra word
+    ///      (`FEE_ORDER_ID_TAG`), so it is longer than any {computeOrderId} preimage and can
+    ///      never equal one, whatever `intentKey` a caller picks.
+    ///
+    ///      The fee is deliberately NOT in the preimage: one intent maps to exactly one
+    ///      priced order whatever fee is quoted, so a backend retry at a re-quoted fee hits
+    ///      `OrderAlreadyExists` instead of escrowing / reserving / paying a second time.
+    ///
+    ///      Why not just fold the fee into `intentKey`: a user may self-create through
+    ///      {createOrderWithProvider} with an arbitrary `intentKey`, so any derived key
+    ///      that is still hashed by {computeOrderId} could be precomputed and front-run
+    ///      at the global fee, blocking the operator's priced order (`OrderAlreadyExists`)
+    ///      or tempting the backend to adopt the cheaper twin. A distinct preimage shape
+    ///      closes that for every entrypoint.
+    function computeOrderIdWithFee(
+        address requester,
+        uint256 amount,
+        address token,
+        OrderTypes.OrderType orderType,
+        bytes32 intentKey
+    ) public view override returns (bytes32) {
+        return
+            keccak256(
+                abi.encode(
+                    block.chainid,
+                    address(this),
+                    requester,
+                    amount,
+                    token,
+                    orderType,
+                    intentKey,
+                    FEE_ORDER_ID_TAG
+                )
+            );
     }
 
     /// @notice Float that is neither escrowed for users nor committed to a pending order.
@@ -804,7 +953,7 @@ contract ElementFlowOrderManager is
     }
 
     function getVersion() external pure virtual returns (string memory) {
-        return "2.1.0";
+        return "2.2.0";
     }
 
     /* --------------------------------------------------------------- internals */

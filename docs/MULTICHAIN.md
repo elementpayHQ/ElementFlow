@@ -96,7 +96,7 @@ Do **not** put `UPGRADER_ROLE` on a CI EOA. Do **not** auto-upgrade on push/merg
 
 ## Order lifecycle (v2 / v2.1)
 
-Status: `None → Pending → Settled | Refunded`. Order id: `keccak256(chainId, address(this), requester, amount, token, orderType, intentKey)`.
+Status: `None → Pending → Settled | Refunded`. Order id: `keccak256(chainId, address(this), requester, amount, token, orderType, intentKey)`; per-order-fee creates (`*WithFee`) append `FEE_ORDER_ID_TAG` (see `computeOrderIdWithFee`), fee not included.
 
 **v2.1 OffRamp refund destination:** `createOrder(requester, refundAddress, …)` / `createOrderWithProvider(..., refundAddress, …)`. Pull still from payer; `refundOrder(orderId)` unchanged (no `to` arg). `address(0)` => payer. `OrderRefunded` indexed `requester` field emits the **payout** address.
 

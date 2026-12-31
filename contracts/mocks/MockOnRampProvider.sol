@@ -37,6 +37,9 @@ contract MockOnRampProvider is IOnRampProvider {
     uint256 public settleOnRampCalls;
     uint256 public settleOffRampCalls;
     bytes32 public lastOrderId;
+    /// @dev Fee split the manager reported to the last `onOrderCreated` call.
+    uint256 public lastCreatedFeeAmount;
+    uint256 public lastCreatedNetAmount;
 
     constructor(bytes32 providerId_) {
         _providerId = providerId_;
@@ -107,6 +110,8 @@ contract MockOnRampProvider is IOnRampProvider {
         require(!createHookShouldRevert, "MockOnRampProvider: create hook reverted");
         onOrderCreatedCalls++;
         lastOrderId = ctx.orderId;
+        lastCreatedFeeAmount = ctx.feeAmount;
+        lastCreatedNetAmount = ctx.netAmount;
     }
 
     function onOrderRefunded(OrderTypes.OrderContext calldata ctx) external override {

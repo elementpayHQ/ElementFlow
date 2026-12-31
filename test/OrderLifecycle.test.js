@@ -433,9 +433,9 @@ describe("ElementFlowOrderManager — order lifecycle", function () {
       ).to.be.revertedWithCustomError(ctx.manager, "OrderNotFound");
     });
 
-    it("reports version 2.1.0", async function () {
+    it("reports version 2.2.0", async function () {
       const ctx = await loadFixture(fixture);
-      expect(await ctx.manager.getVersion()).to.equal("2.1.0");
+      expect(await ctx.manager.getVersion()).to.equal("2.2.0");
     });
   });
 

@@ -55,6 +55,13 @@ MUST change — Aggregator (element-pay-aggregator)
 5) Token allowlist: tokens must be setTokenAllowed(true) on OrderManager (and setTokenSupported on TreasuryPool for pool route) or create reverts TokenNotAllowed / TokenNotSupported.
 
 6) Fees: if feeBps > 0, settle pays net to user and fee to feeRecipient. Align fiat accounting with net vs gross.
+   Per-order fee (v2.2): createOrderWithFee(..., messageHash, feeBps) / createOrderWithProviderAndFee(..., providerId, intentKey, feeBps),
+   ORDER_CREATOR_ROLE only, feeBps <= MAX_FEE_BPS (5000 of 100000). These use a SEPARATE order id:
+   computeOrderIdWithFee = keccak256(abi.encode(chainId, address(this), requester, amount, token, orderType, intentKey, FEE_ORDER_ID_TAG)),
+   FEE_ORDER_ID_TAG = keccak256("ElementFlow.OrderManager.feeOrderId.v1"); for createOrderWithFee intentKey = keccak256(bytes(messageHash)).
+   The fee is NOT in the id: a retry of the same intent at any fee reverts OrderAlreadyExists (idempotent success) and the FIRST fee
+   stands — read it from getOrderRecord(orderId).feeBps / OrderFeeSnapshot. A deliberate reprice needs a new intentKey (new messageHash).
+   An OrderCreated/OrderFeeSnapshot(custom=false) with the same messageHash is a self-created order, not the priced one — never adopt it.
 
 7) Optional later: createOrderWithProvider(...) when routing non-default on-chain adapters (partner IOnRampProvider). Off-chain PSP "provider" strings are NOT the same as bytes32 providerId.
 
